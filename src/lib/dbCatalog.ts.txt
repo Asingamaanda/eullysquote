@@ -1,0 +1,61 @@
+// src/lib/dbCatalog.ts
+import { supabaseServer } from './supabase';
+import type { Catalog, PackagingMap, ElectricityModel } from './pricing';
+
+export async function fetchCatalogFromDB(): Promise<Catalog> {
+  const sb = supabaseServer();
+  const [sizesRes, optsRes, setRes] = await Promise.all([
+    sb.from('catalog_sizes').select('name, serves, base_price').order('base_price'),
+    sb.from('catalog_options').select('group_name, name, extra').order('group_name').order('name'),
+    sb.from('settings_pricing').select('per_extra_layer, packaging_flat, delivery_per_km, vat_rate, min_markup_pct, delivery_min_fee').single(),
+  ]);
+
+  const group = (g: string) => (optsRes.data || [])
+    .filter(o => o.group_name === g)
+    .map(o => ({ name: o.name, extra: Number(o.extra||0) }));
+
+  return {
+    baseSizes: (sizesRes.data||[]).map(s=>({ name:s.name, serves:s.serves, basePrice:Number(s.base_price||0) })),
+    perExtraLayer: Number(setRes.data?.per_extra_layer || 0),
+    flavours: group('flavour'),
+    fillings: group('filling'),
+    toppings: group('topping'),
+    extras: group('extra'),
+    packagingFlat: Number(setRes.data?.packaging_flat || 0),
+    deliveryPerKm: Number(setRes.data?.delivery_per_km || 0),
+    vatRate: Number(setRes.data?.vat_rate || 0.15),
+  };
+}
+
+export async function fetchPackagingMap(): Promise<PackagingMap> {
+  const sb = supabaseServer();
+  const { data } = await sb.from('packaging_map').select('size_name, box_cost, board_cost');
+  const map: PackagingMap = {};
+  (data||[]).forEach(row => { map[row.size_name] = { box: Number(row.box_cost||0), board: Number(row.board_cost||0) }; });
+  return map;
+}
+
+export async function fetchGuardrails(): Promise<{ minMarkupPct: number; deliveryMinFee: number; rounding: 0.5|1|0.1 }> {
+  const sb = supabaseServer();
+  const { data } = await sb.from('settings_pricing').select('min_markup_pct, delivery_min_fee').single();
+  return {
+    minMarkupPct: Number(data?.min_markup_pct || 0.25),
+    deliveryMinFee: Number(data?.delivery_min_fee || 0),
+    rounding: 1
+  };
+}
+
+export async function fetchStoveModel(): Promise<ElectricityModel> {
+  const sb = supabaseServer();
+  const { data } = await sb.from('stove_models').select('name, type, oven_kw, tariff_r_per_kwh').limit(1).maybeSingle();
+  // Fill with sensible defaults if empty
+  return {
+    name: data?.name || 'Convection oven',
+    type: (data?.type as any) || 'electric',
+    ovenKW: Number(data?.oven_kw || 3.5),
+    bakingHoursPerBatch: 1.2,
+    dutyCyclePct: 0.7,
+    tariffRPerKWh: Number(data?.tariff_r_per_kwh || 3.2),
+    cakesPerBatch: 2,
+  };
+}

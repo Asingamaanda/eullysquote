@@ -1,0 +1,74 @@
+// src/pages/api/estimate.ts
+import type { NextApiRequest, NextApiResponse } from 'next';
+import { estimatePublic, MOCK_CATALOG } from '@/lib/pricing';
+import { fetchCatalogFromDB, fetchPackagingMap, fetchGuardrails, fetchStoveModel } from '@/lib/dbCatalog';
+import { supabaseServer } from '@/lib/supabase';
+
+export default async function handler(req: NextApiRequest, res: NextApiResponse) {
+  try {
+    const { size = '8"', layers = '2', deliveryKm = '0', flavour = '', filling = '' } = req.query;
+
+    // assemble catalog + guards
+    const [catalog, packagingMap, guard, stove] = await Promise.all([
+      fetchCatalogFromDB().catch(() => MOCK_CATALOG),
+      fetchPackagingMap().catch(() => ({})),
+      fetchGuardrails().catch(() => ({ minMarkupPct: 0.25, deliveryMinFee: 0, rounding: 1 })),
+      fetchStoveModel().catch(() => ({
+        name:'Convection oven', type:'electric', ovenKW:3.5, bakingHoursPerBatch:1.2, dutyCyclePct:0.7, tariffRPerKWh:3.2, cakesPerBatch:2
+      })),
+    ]);
+
+    // Optional: pull admin drivers to build cost stack preview (ingredients may be filled via recipe selection)
+    const sb = supabaseServer();
+    const [overR, depR, elecR, labR, settingsR] = await Promise.all([
+      sb.from('overheads').select('monthly_cost, pct_for_baking'),
+      sb.from('depreciation_assets').select('purchase_price, useful_life_years, units_per_year, business_use_pct'),
+      sb.from('electricity_models').select('oven_kw, baking_hours_per_batch, duty_cycle_pct, tariff_r_per_kwh, cakes_per_batch').limit(1).maybeSingle(),
+      sb.from('labour_models').select('monthly_income_goal, days_per_week, hours_per_day').limit(1).maybeSingle(),
+      sb.from('settings_pricing').select('packaging_flat').single(),
+    ]);
+
+    // Build AdminInputs (use stove model + electricity model’s time/duty/cakes)
+    const admin = {
+      ingredients: 0, // if recipe provided via POST body we’d compute; for GET demo leave 0
+      packaging: Number(settingsR.data?.packaging_flat || 0), // will be overridden by map in estimatePublic
+      overheadsMonthly: (overR.data||[]).map(o => ({ monthlyCost: Number(o.monthly_cost||0), pctForBaking: Number(o.pct_for_baking||0) })),
+      depreciationAssets: (depR.data||[]).map(a => ({
+        price: Number(a.purchase_price||0), lifeYears: Number(a.useful_life_years||1),
+        unitsPerYear: Number(a.units_per_year||1), businessUsePct: Number(a.business_use_pct||1)
+      })),
+      electricityModel: {
+        name: stove.name,
+        type: stove.type as any,
+        ovenKW: Number(stove.ovenKW||elecR.data?.oven_kw||0),
+        bakingHoursPerBatch: Number(elecR.data?.baking_hours_per_batch || 1),
+        dutyCyclePct: Number(elecR.data?.duty_cycle_pct || 1),
+        tariffRPerKWh: Number(stove.tariffRPerKWh||elecR.data?.tariff_r_per_kwh||0),
+        cakesPerBatch: Number(elecR.data?.cakes_per_batch || 1),
+      },
+      labour: {
+        monthlyIncomeGoal: Number(labR.data?.monthly_income_goal||0),
+        daysPerWeek: Number(labR.data?.days_per_week||5),
+        hoursPerDay: Number(labR.data?.hours_per_day||6),
+        hoursPerCake: 1,
+      },
+      cakesPerMonth: 120,
+    };
+
+    const selections = {
+      size: String(size),
+      layers: Number(layers)||1,
+      flavour: String(flavour),
+      filling: String(filling),
+      toppings: [],
+      extras: [],
+      deliveryKm: Number(deliveryKm)||0,
+      // recipe: can be injected on POST for admin quotes
+    };
+
+    const estimate = estimatePublic(catalog, packagingMap, selections, admin, guard);
+    return res.status(200).json({ ok: true, estimate });
+  } catch (err: any) {
+    return res.status(500).json({ ok: false, error: err?.message || 'server error' });
+  }
+}

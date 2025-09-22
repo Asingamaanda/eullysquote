@@ -1,0 +1,212 @@
+// src/lib/pricing.ts
+export type Catalog = {
+  baseSizes: Array<{ name: string; serves: number; basePrice: number }>;
+  perExtraLayer: number;
+  flavours: Array<{ name: string; extra: number }>;
+  fillings: Array<{ name: string; extra: number }>;
+  toppings: Array<{ name: string; extra: number }>;
+  extras: Array<{ name: string; extra: number }>;
+  packagingFlat: number;      // legacy fallback
+  deliveryPerKm: number;      // e.g. 6
+  vatRate: number;            // e.g. 0.15
+};
+
+export type PackagingMap = Record<string, { box: number; board: number }>;
+
+export type ElectricityModel = {
+  name: string;            // e.g. "Convection oven"
+  type: 'electric' | 'gas' | 'hybrid';
+  ovenKW: number;          // kW rating (electric/hybrid)
+  bakingHoursPerBatch: number;
+  dutyCyclePct: number;    // 0..1 (e.g. 0.7)
+  tariffRPerKWh: number;   // R/kWh
+  cakesPerBatch: number;   // batch size
+};
+
+export type AdminInputs = {
+  ingredients: number;
+  packaging: number;                           // computed from map, or fallback flat
+  overheadsMonthly: Array<{ monthlyCost: number; pctForBaking: number }>;
+  depreciationAssets: Array<{ price: number; lifeYears: number; unitsPerYear: number; businessUsePct: number }>;
+  electricityModel: ElectricityModel;
+  labour: { monthlyIncomeGoal: number; daysPerWeek: number; hoursPerDay: number; hoursPerCake: number };
+  cakesPerMonth: number;
+};
+
+export type Selections = {
+  size: string;
+  layers: number;
+  flavour?: string;
+  filling?: string;
+  toppings?: string[];
+  extras?: string[];
+  deliveryKm: number;
+  // Optional recipe context (if Admin selected a recipe)
+  recipe?: {
+    baseLayers: number;
+    baseServings: number;
+    wastagePct: number;            // 0..1
+    ingredientLines: Array<{ qtyBaseUnits: number; unitCost: number }>;
+  };
+};
+
+export type Guardrails = {
+  minMarkupPct: number;            // e.g. 0.25
+  deliveryMinFee: number;          // R
+  rounding: 0.5 | 1 | 0.1;         // retail rounding step; default 1
+};
+
+export function round2(n: number) { return Math.round(n * 100) / 100; }
+function retailRound(n: number, step: number) {
+  if (!step || step <= 0) return round2(n);
+  return Math.round(n / step) * step;
+}
+
+export function stoveCostLine(e: ElectricityModel) {
+  if (e.type === 'electric' || e.type === 'hybrid') {
+    const kWh = e.ovenKW * e.bakingHoursPerBatch * (e.dutyCyclePct || 1);
+    const batchCost = kWh * e.tariffRPerKWh;
+    const perCake = e.cakesPerBatch ? batchCost / e.cakesPerBatch : batchCost;
+    const brief = `${e.name} (${e.ovenKW} kW @ R${round2(e.tariffRPerKWh)}/kWh, duty ${Math.round((e.dutyCyclePct||1)*100)}%): ~R${round2(perCake)} per cake`;
+    return { perCake: round2(perCake), brief };
+  }
+  // Extend here if you add gas usage explicitly
+  return { perCake: 0, brief: `${e.name}: included` };
+}
+
+export function adminCostAnalysis(inputs: AdminInputs) {
+  const overheadsMonthly = inputs.overheadsMonthly.reduce((s, o) => s + Number(o.monthlyCost||0) * Number(o.pctForBaking||0), 0);
+  const overheadsPerCake = inputs.cakesPerMonth ? overheadsMonthly / inputs.cakesPerMonth : 0;
+
+  const depreciationPerCake = inputs.depreciationAssets.reduce((s, a) => {
+    const annual = a.lifeYears > 0 ? Number(a.price||0) / Number(a.lifeYears||1) : 0;
+    const business = annual * Number(a.businessUsePct||0);
+    const perUnit = a.unitsPerYear ? business / a.unitsPerYear : 0;
+    return s + perUnit;
+  }, 0);
+
+  const { perCake: electricityPerCake, brief: electricityBrief } = stoveCostLine(inputs.electricityModel);
+
+  const weeksPerMonth = 4.33;
+  const totalHours = inputs.labour.daysPerWeek * inputs.labour.hoursPerDay * weeksPerMonth;
+  const hourly = totalHours ? (inputs.labour.monthlyIncomeGoal / totalHours) : 0;
+  const labourPerCake = hourly * inputs.labour.hoursPerCake;
+
+  const totalCost = round2(
+    Number(inputs.ingredients||0) +
+    Number(inputs.packaging||0) +
+    overheadsPerCake +
+    depreciationPerCake +
+    electricityPerCake +
+    labourPerCake
+  );
+
+  return {
+    ingredients: round2(inputs.ingredients),
+    packaging: round2(inputs.packaging),
+    overheadsPerCake: round2(overheadsPerCake),
+    depreciationPerCake: round2(depreciationPerCake),
+    electricityPerCake: round2(electricityPerCake),
+    electricityBrief,
+    labourPerCake: round2(labourPerCake),
+    totalCost
+  };
+}
+
+export function estimatePublic(
+  catalog: Catalog,
+  packagingMap: PackagingMap,
+  selections: Selections,
+  admin: AdminInputs,
+  guard: Guardrails = { minMarkupPct: 0.25, deliveryMinFee: 0, rounding: 1 }
+) {
+  // ── Catalog-based customer-facing adders
+  const sizeRow = catalog.baseSizes.find(s => s.name === selections.size);
+  const layers = Math.max(1, Number(selections.layers||1));
+  const base = sizeRow ? Number(sizeRow.basePrice||0) : 0;
+  const extraLayers = Math.max(0, layers - 1) * Number(catalog.perExtraLayer||0);
+  const flavourExtra = (catalog.flavours.find(f=>f.name===selections.flavour)?.extra || 0);
+  const fillingExtra = (catalog.fillings.find(f=>f.name===selections.filling)?.extra || 0);
+  const toppingsExtra = (selections.toppings||[]).reduce((sum, t) => {
+    const row = catalog.toppings.find(x=>x.name===t);
+    return sum + (row?.extra||0);
+  },0);
+  const extrasExtra = (selections.extras||[]).reduce((sum, x) => {
+    const row = catalog.extras.find(e=>e.name===x);
+    return sum + (row?.extra||0);
+  },0);
+
+  // ── Packaging by size (fallback to legacy flat if missing)
+  const pkgRow = packagingMap[selections.size];
+  const packaging = pkgRow ? Number(pkgRow.box||0) + Number(pkgRow.board||0)
+                           : Number(catalog.packagingFlat||0);
+
+  // ── Delivery (min fee guardrail)
+  const deliveryRaw = Number(selections.deliveryKm||0) * Number(catalog.deliveryPerKm||0);
+  const delivery = Math.max(deliveryRaw, Number(guard.deliveryMinFee||0));
+
+  // ── Recipe-based ingredients (optional) with scaling & wastage
+  let ingredientsFromRecipe = 0;
+  let wastagePct = 0;
+  if (selections.recipe?.ingredientLines?.length) {
+    const baseLayers = selections.recipe.baseLayers || 1;
+    const layerScale = layers / baseLayers;
+    wastagePct = selections.recipe.wastagePct || 0;
+    const raw = selections.recipe.ingredientLines.reduce((s, line) =>
+      s + Number(line.qtyBaseUnits||0) * Number(line.unitCost||0), 0);
+    ingredientsFromRecipe = raw * layerScale * (1 + wastagePct);
+  }
+
+  // ── Customer-facing subtotal ex VAT (menu prices + delivery + packaging)
+  const subtotalExVat = round2(
+    base + extraLayers + flavourExtra + fillingExtra + toppingsExtra + extrasExtra + packaging + delivery
+  );
+  const vat = round2(subtotalExVat * (catalog.vatRate || 0.15));
+  const totalIncVat = round2(subtotalExVat + vat);
+
+  // ── Admin cost stack (if provided) — pass packaging from map & recipe ingredients
+  const costInputs: AdminInputs = {
+    ...admin,
+    packaging,
+    ingredients: selections.recipe ? ingredientsFromRecipe : Number(admin.ingredients||0),
+  };
+  const stack = adminCostAnalysis(costInputs);
+
+  // ── Suggested selling with guardrails (use higher of selected markup vs min)
+  // Here: infer markup from catalog base? or use guard.minMarkupPct as baseline.
+  const minMarkup = guard.minMarkupPct || 0.25;
+  const sellingExVat = round2(stack.totalCost * (1 + minMarkup));
+  const sellingIncVat = round2(sellingExVat * (1 + (catalog.vatRate||0.15)));
+  const sellingRounded = retailRound(sellingIncVat, guard.rounding || 1);
+
+  return {
+    breakdown: {
+      base, extraLayers, flavourExtra, fillingExtra, toppingsExtra, extrasExtra,
+      packaging, delivery, vat,
+      // admin detail
+      ingredientsFromRecipe: round2(ingredientsFromRecipe),
+      wastagePct,
+      costStack: stack
+    },
+    subtotalExVat, vat, totalIncVat,
+    suggestedPriceIncVat: sellingRounded, // rounded guardrail price (inc VAT)
+  };
+}
+
+// Keep a mock for development if DB is empty
+export const MOCK_CATALOG: Catalog = {
+  baseSizes: [
+    { name: '6"', serves: 8, basePrice: 280 },
+    { name: '8"', serves: 12, basePrice: 380 },
+    { name: '10"', serves: 20, basePrice: 520 },
+    { name: '12"', serves: 30, basePrice: 680 },
+  ],
+  perExtraLayer: 90,
+  flavours: ['Vanilla','Chocolate','Red Velvet','Lemon','Carrot'].map(n => ({ name: n, extra: 0 })),
+  fillings: ['Vanilla Buttercream','Ganache','Cream Cheese','Lemon Curd','Caramel'].map(n => ({ name: n, extra: 20 })),
+  toppings: ['Berries','Macarons','Chocolate Drip','Coconut','Florals'].map(n => ({ name: n, extra: 40 })),
+  extras: ['Plaque','Sparklers','Tall Candles','Fondant Name'].map(n => ({ name: n, extra: 30 })),
+  packagingFlat: 25,
+  deliveryPerKm: 6,
+  vatRate: 0.15
+};
